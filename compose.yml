@@ -1,9 +1,24 @@
+# Clicker, Sprint 6: PostgreSQL streaming replication.
+#
+#   postgres           the primary database (NocoBase reads and writes here)
+#   replica-intranet   standby on the intranet, streams straight from the primary
+#   replica-offsite    standby on the offsite network, streams over a WireGuard VPN
+#
+# Two Docker networks stand in for the real-world layout:
+#   intranet  10.78.2.0/24  the office network: NocoBase, the primary and the first replica
+#   offsite   10.78.1.0/24  a network outside the office (a work-from-home network)
+#   (the WireGuard tunnel between the offsite side and the VPN gateway uses 10.78.9.0/24)
+# See README.md for how to run and verify it.
 services:
   postgres:
     image: postgres:16
     entrypoint: ["/bin/sh", "/prepare-postgres.sh"]
     restart: unless-stopped
-    command: postgres -c wal_level=logical
+    # hba_file: who may connect (see postgres/pg_hba.conf). wal_keep_size: spare WAL for standbys.
+    command: postgres -c wal_level=logical -c hba_file=/etc/postgresql/pg_hba.conf -c wal_keep_size=256MB
+    networks:
+      intranet:
+        ipv4_address: 10.78.2.11
     environment:
       POSTGRES_USER: nocobase
       POSTGRES_PASSWORD: nocobase
@@ -18,10 +33,12 @@ services:
       - ./storage/db/postgres:/var/lib/postgresql/data
       - ./scripts/prepare-postgres.sh:/prepare-postgres.sh:ro
       - ./seed/prototype.sql:/docker-entrypoint-initdb.d/01-prototype.sql:ro
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
 
   prototype-migrations:
     image: postgres:16
     restart: "no"
+    networks: [intranet]
     depends_on:
       postgres:
         condition: service_healthy
@@ -31,12 +48,14 @@ services:
       - ./scripts/migrate-admin-email.sql:/migrate-admin-email.sql:ro
       - ./scripts/migrate-table-actions.sql:/migrate-table-actions.sql:ro
       - ./scripts/migrate-sprint3.sql:/migrate-sprint3.sql:ro
-    command: ["psql", "-h", "postgres", "-U", "nocobase", "-d", "nocobase", "-v", "ON_ERROR_STOP=1", "-f", "/migrate-admin-email.sql", "-f", "/migrate-table-actions.sql", "-f", "/migrate-sprint3.sql"]
+      - ./scripts/migrate-sprint6.sql:/migrate-sprint6.sql:ro
+    command: ["psql", "-h", "postgres", "-U", "nocobase", "-d", "nocobase", "-v", "ON_ERROR_STOP=1", "-f", "/migrate-admin-email.sql", "-f", "/migrate-table-actions.sql", "-f", "/migrate-sprint3.sql", "-f", "/migrate-sprint6.sql"]
 
   app:
     # The exported page models were tested with this exact NocoBase image.
     image: nocobase/nocobase@sha256:df2d3e90eafa9a742163781761beba725f147d5d1ac0f722be03ff0da0cfbec1
     restart: unless-stopped
+    networks: [intranet]
     depends_on:
       prototype-migrations:
         condition: service_completed_successfully
@@ -68,3 +87,134 @@ services:
       - ./seed/assets/logo-sheoaa.png:/app/nocobase/storage/uploads/logo-sheoaa.png:ro
     ports:
       - "127.0.0.1:${NOCOBASE_PORT:-13003}:80"
+
+  # ---- Sprint 6: replicas ---------------------------------------------------------
+
+  replica-intranet:
+    # Standby on the intranet. First start: copies the primary with pg_basebackup.
+    # After that it follows the primary by streaming its WAL, and only allows reads.
+    image: postgres:16
+    entrypoint: ["/bin/sh", "/start-replica.sh"]
+    command: postgres
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      prototype-migrations:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_PASSWORD: nocobase
+      PRIMARY_HOST: postgres
+      PRIMARY_PORT: "5432"
+      REPLICATION_USER: replicator
+      REPLICATION_PASSWORD: replicator
+      REPLICATION_SLOT: replica_intranet
+      APPLICATION_NAME: replica_intranet
+    volumes:
+      - ./storage/db/replica-intranet:/var/lib/postgresql/data
+      - ./replica/start-replica.sh:/start-replica.sh:ro
+    networks:
+      intranet:
+        ipv4_address: 10.78.2.12
+    healthcheck:
+      # Healthy once it is a standby that accepts read-only connections.
+      test: ["CMD-SHELL", "psql -U nocobase -d nocobase -tAc 'select pg_is_in_recovery()' | grep -qx t"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  vpn-server:
+    # WireGuard gateway on the intranet. It listens for the tunnel on the offsite-facing
+    # address and hands tunnel traffic for port 5432 to the primary database.
+    build: ./vpn
+    image: clicker-vpn-tools:sprint6
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["sh", "/vpn/entrypoint.sh", "gateway"]
+    environment:
+      WG_CONF: /vpn/server/wg0.conf
+      WG_ADDRESS: 10.78.9.1/24
+      FORWARD_PORT: "5432"
+      FORWARD_TARGET: postgres:5432
+    volumes:
+      - ./vpn:/vpn:ro
+    networks:
+      offsite:
+        ipv4_address: 10.78.1.20
+      intranet:
+        ipv4_address: 10.78.2.20
+    healthcheck:
+      test: ["CMD-SHELL", "wg show wg0 public-key"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  wfh-vpn:
+    # The offsite end of the tunnel. The offsite replica below shares this container's
+    # network, so everything it sends to 10.78.9.1 goes through the VPN.
+    build: ./vpn
+    image: clicker-vpn-tools:sprint6
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    depends_on:
+      vpn-server:
+        condition: service_healthy
+    command: ["sh", "/vpn/entrypoint.sh", "client"]
+    environment:
+      WG_CONF: /vpn/home/wg0.conf
+      WG_ADDRESS: 10.78.9.2/24
+    volumes:
+      - ./vpn:/vpn:ro
+    networks:
+      offsite:
+        ipv4_address: 10.78.1.30
+    healthcheck:
+      # A reply from the gateway's tunnel address means the VPN is up.
+      test: ["CMD-SHELL", "ping -c 1 -W 2 10.78.9.1 >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      start_period: 5s
+      retries: 20
+
+  replica-offsite:
+    # Standby on the offsite network. It has no network of its own: it runs inside
+    # wfh-vpn's network, so its only way to the primary is the VPN (10.78.9.1:5432).
+    image: postgres:16
+    entrypoint: ["/bin/sh", "/start-replica.sh"]
+    command: postgres
+    restart: unless-stopped
+    network_mode: "service:wfh-vpn"
+    depends_on:
+      wfh-vpn:
+        condition: service_healthy
+      prototype-migrations:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_PASSWORD: nocobase
+      PRIMARY_HOST: 10.78.9.1
+      PRIMARY_PORT: "5432"
+      REPLICATION_USER: replicator
+      REPLICATION_PASSWORD: replicator
+      REPLICATION_SLOT: replica_offsite
+      APPLICATION_NAME: replica_offsite
+    volumes:
+      - ./storage/db/replica-offsite:/var/lib/postgresql/data
+      - ./replica/start-replica.sh:/start-replica.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "psql -U nocobase -d nocobase -tAc 'select pg_is_in_recovery()' | grep -qx t"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+networks:
+  intranet:
+    ipam:
+      config:
+        - subnet: 10.78.2.0/24
+  offsite:
+    ipam:
+      config:
+        - subnet: 10.78.1.0/24
