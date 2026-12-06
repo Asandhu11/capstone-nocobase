@@ -23,7 +23,7 @@ PY
 cd "$run_dir/extracted"
 export CLICKER_STORAGE="$run_dir/extracted/storage"
 export E2E_RESULTS="$run_dir/verification-results"
-export NOCOBASE_PORT="${E2E_PORT:-13145}"
+export CLICKER_PORT="${E2E_PORT:-13145}"
 cleanup() {
   status=$?
   trap - EXIT
@@ -58,5 +58,5 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 docker compose -p "$project" config > "$E2E_RESULTS/compose-resolved.yml"
-docker compose -p "$project" --profile e2e up -d --wait --wait-timeout 600 app selenium
+docker compose -p "$project" --profile e2e up -d --wait --wait-timeout 600 proxy selenium
 docker compose -p "$project" --profile e2e run --rm --build e2e

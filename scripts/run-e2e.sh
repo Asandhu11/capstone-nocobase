@@ -8,7 +8,7 @@ run_dir="$PWD/.test-runs/$run_id"
 mkdir -p "$run_dir/storage" "$run_dir/results"
 export CLICKER_STORAGE="$run_dir/storage"
 export E2E_RESULTS="$run_dir/results"
-export NOCOBASE_PORT="${E2E_PORT:-13144}"
+export CLICKER_PORT="${E2E_PORT:-13144}"
 cleanup() {
   status=$?
   trap - EXIT
@@ -20,5 +20,5 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-docker compose -p "$project" --profile e2e up -d --wait --wait-timeout 600 app selenium
+docker compose -p "$project" --profile e2e up -d --wait --wait-timeout 600 proxy selenium
 docker compose -p "$project" --profile e2e run --rm --build e2e "$@"
