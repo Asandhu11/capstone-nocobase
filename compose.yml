@@ -15,7 +15,7 @@ services:
       timeout: 5s
       retries: 60
     volumes:
-      - ./storage/db/postgres:/var/lib/postgresql/data
+      - ${CLICKER_STORAGE:-./storage}/db/postgres:/var/lib/postgresql/data
       - ./scripts/prepare-postgres.sh:/prepare-postgres.sh:ro
       - ./seed/prototype.sql:/docker-entrypoint-initdb.d/01-prototype.sql:ro
     networks: [intranet]
@@ -60,13 +60,13 @@ services:
         - CMD
         - node
         - -e
-        - "require('http').get('http://127.0.0.1/api/pm:listEnabled',r=>{r.resume();process.exit(r.statusCode===200?0:1)}).on('error',()=>process.exit(1))"
+        - "require('http').get('http://127.0.0.1/api/pm:listEnabled',r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>{try{process.exit(r.statusCode===200&&Array.isArray(JSON.parse(b).data)?0:1)}catch{process.exit(1)}})}).on('error',()=>process.exit(1))"
       interval: 10s
       timeout: 5s
       start_period: 60s
       retries: 60
     volumes:
-      - ./storage:/app/nocobase/storage
+      - ${CLICKER_STORAGE:-./storage}:/app/nocobase/storage
       - ./seed/assets/logo-sheoaa.png:/app/nocobase/storage/uploads/logo-sheoaa.png:ro
     # No published port: NocoBase is reachable only through the proxy.
     networks: [intranet]
@@ -81,8 +81,8 @@ services:
         condition: service_healthy
     volumes:
       - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - ./storage/proxy/data:/data
-      - ./storage/proxy/config:/config
+      - ${CLICKER_STORAGE:-./storage}/proxy/data:/data
+      - ${CLICKER_STORAGE:-./storage}/proxy/config:/config
     ports:
       # This computer plays the public internet: http://localhost:13005
       - "127.0.0.1:${CLICKER_PORT:-13005}:80"
@@ -91,7 +91,7 @@ services:
         ipv4_address: 10.0.1.10
       intranet:
         ipv4_address: 10.0.2.10
-        aliases: [proxy.intranet.test]
+        aliases: [proxy.intranet.test, clicker.test]
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/signin"]
       interval: 5s
@@ -181,6 +181,42 @@ services:
     depends_on:
       home:
         condition: service_healthy
+
+  selenium:
+    image: selenium/standalone-chromium:4.51.0-20261010
+    profiles: [e2e]
+    shm_size: 2gb
+    environment:
+      SE_NODE_MAX_SESSIONS: "1"
+      SE_NODE_SESSION_TIMEOUT: "180"
+    healthcheck:
+      # A busy single-session Grid can report ready=false; it is still healthy.
+      test: ["CMD-SHELL", "curl -fsS --noproxy '*' http://127.0.0.1:4444/status | jq -e '.value.nodes | any(.availability == \"UP\")' >/dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+    # Grid and browser-control ports stay on the intranet network.
+    networks: [intranet]
+
+  e2e:
+    build: ./tests/e2e
+    profiles: [e2e]
+    depends_on:
+      proxy:
+        condition: service_healthy
+      selenium:
+        condition: service_healthy
+    environment:
+      # Chromium upgrades bare service names to HTTPS; use a .test alias. The alias is the
+      # proxy's intranet address, so the tests go through Caddy like an office computer.
+      CLICKER_TEST_URL: http://clicker.test
+      SELENIUM_REMOTE_URL: http://selenium:4444
+      E2E_ARTIFACTS: /artifacts
+    volumes:
+      - ./tests/e2e:/tests:ro
+      - ${E2E_RESULTS:-./test-results}:/artifacts
+    command: ["pytest", "-v", "--tb=short", "--junitxml=/artifacts/results.xml", "-p", "no:cacheprovider"]
+    networks: [intranet]
 
 networks:
   # The internet and the DMZ.
