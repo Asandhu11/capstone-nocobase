@@ -1,4 +1,87 @@
-# Clicker Sprint 5: Caddy proxy
+# Clicker Sprint 6: database replication
+
+**Developer:** Ayoola Morakinyo
+
+**Branch:** `sprint6-Ayoola`
+
+**Base:** `sprint5-Ayoola` (the Caddy proxy and WireGuard VPN from Sprint 5), which sits on team `main` at `e0f3c52`
+
+## What Sprint 6 adds
+
+The website's PostgreSQL server now has two streaming replicas. Each one is a full,
+read-only copy that receives every change from the primary as it happens.
+
+| Service | Where it runs | Address | Data on this computer |
+| --- | --- | --- | --- |
+| `postgres` (primary, takes all writes) | intranet | 10.0.2.30 | `./storage/db/postgres` |
+| `replica-intranet` | intranet, next to the primary | 10.0.2.31 | `./storage/db/replica-intranet` |
+| `replica-offsite` | the work-from-home computer, on the internet only | shares `home`, 10.0.1.30 | `./storage/db/replica-offsite` |
+
+How it works:
+
+- **Stream-based replication.** The primary sends its write-ahead log to each replica over a
+  replication connection. Nothing is copied on a timer and no dump files are used.
+- **First start.** `replication/replica.sh` copies the whole primary with `pg_basebackup`,
+  then starts PostgreSQL in standby mode. Later starts reuse the copy in the bind mount and
+  resume where they stopped.
+- **A login just for replication.** `replication/primary-setup.sql` creates the `replicator`
+  role and one replication slot per replica. The `replication-setup` service runs it on every
+  start, and it changes nothing when they already exist.
+- **Who may connect.** `replication/pg_hba.conf` lets the `replicator` login open replication
+  connections from two addresses only: the intranet replica (10.0.2.31) and the VPN server
+  (10.0.2.20).
+- **Offsite over the VPN.** The work-from-home computer is on the `public` network only. The
+  primary is on the `intranet` network, which has no route in or out. The only path between
+  them is the WireGuard tunnel from Sprint 5, so the offsite replication is encrypted and the
+  database is never published to the internet. The primary sees the offsite replica arriving
+  from the VPN server's intranet address.
+- **If the VPN drops.** The offsite replica keeps answering reads from its own copy. Its slot
+  makes the primary keep the changes it missed (up to 1 GB), and it catches up when the tunnel
+  returns.
+- **Not exposed.** The offsite replica listens on localhost only. Neither replica publishes a port.
+
+## Run and verify Sprint 6
+
+1. Start Docker Desktop.
+2. In this folder run `docker compose up -d --wait --wait-timeout 600`. The command returns
+   when every service is healthy. A replica is healthy only when it is streaming.
+3. Run `./scripts/verify-replication.sh`. Expected last line: `25 passed, 0 failed`. It checks that:
+   - the primary shows two replicas in the `streaming` state, each on its own slot;
+   - both replicas are in standby mode and refuse writes;
+   - the Clicker tables and user count match on all three databases;
+   - a new row written on the primary appears on both replicas;
+   - the intranet replica connects from 10.0.2.31 and the offsite replica arrives through the
+     VPN server (10.0.2.20), has no intranet address, and routes to the primary through `wg0`;
+   - with the VPN turned off, the intranet replica still receives a new row and the offsite
+     replica does not; with the VPN back on, the offsite replica catches up.
+
+   The script writes only to its own small table, `sprint6_replication_check`.
+4. Optional, by hand:
+   - See the replicas from the primary:
+     `docker compose exec postgres psql -U nocobase -d nocobase -c "select application_name, client_addr, state, replay_lag from pg_stat_replication"`
+   - Change something in Clicker: open http://localhost:13005, sign in as `entry@clicker.test` /
+     `admin123`, and record an entry. Then count the entries on each database:
+     `for s in postgres replica-intranet replica-offsite; do docker compose exec -T $s psql -U nocobase -d nocobase -Atc 'select count(*) from "entryRecords"'; done`
+     All three print the same number.
+   - Try to write on a replica:
+     `docker compose exec replica-offsite psql -U nocobase -d nocobase -c "create table t (id int)"`
+     PostgreSQL answers `cannot execute CREATE TABLE in a read-only transaction`.
+5. `./scripts/verify-proxy.sh` from Sprint 5 still passes (`32 passed, 0 failed`).
+
+| Host path | Contents |
+| --- | --- |
+| `./replication/primary-setup.sql` | Replication login and slots on the primary |
+| `./replication/pg_hba.conf` | Who may connect to the primary |
+| `./replication/replica.sh` | Start script shared by both replicas |
+| `./scripts/verify-replication.sh` | The checks listed above |
+| `./storage/db/replica-intranet/` | The intranet replica's database files |
+| `./storage/db/replica-offsite/` | The offsite replica's database files |
+
+Stop the stack with `docker compose down` before copying or zipping `storage/`.
+
+---
+
+# Sprint 5 notes: Caddy proxy (unchanged below)
 
 **Developer:** Ayoola Morakinyo
 

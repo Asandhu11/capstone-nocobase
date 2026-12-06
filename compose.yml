@@ -1,9 +1,23 @@
 services:
+  # The website's PostgreSQL server (the primary). Sprint 6 (Ayoola): it now has a fixed intranet
+  # address, its own pg_hba.conf, and settings that let two replicas stream its changes.
   postgres:
     image: postgres:16
     entrypoint: ["/bin/sh", "/prepare-postgres.sh"]
     restart: unless-stopped
-    command: postgres -c wal_level=logical
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      # A replica that stays away (VPN down) cannot fill the disk: at most 1 GB of log is kept for it.
+      - -c
+      - max_slot_wal_keep_size=1GB
     environment:
       POSTGRES_USER: nocobase
       POSTGRES_PASSWORD: nocobase
@@ -18,7 +32,77 @@ services:
       - ${CLICKER_STORAGE:-./storage}/db/postgres:/var/lib/postgresql/data
       - ./scripts/prepare-postgres.sh:/prepare-postgres.sh:ro
       - ./seed/prototype.sql:/docker-entrypoint-initdb.d/01-prototype.sql:ro
+      - ./replication/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    networks:
+      intranet:
+        ipv4_address: 10.0.2.30
+
+  # Sprint 6 (Ayoola): creates the replication login and one slot per replica on the primary.
+  # Runs on every start and changes nothing when they already exist.
+  replication-setup:
+    image: postgres:16
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: nocobase
+    volumes:
+      - ./replication/primary-setup.sql:/primary-setup.sql:ro
     networks: [intranet]
+    command: ["psql", "-h", "postgres", "-U", "nocobase", "-d", "nocobase", "-v", "ON_ERROR_STOP=1", "-f", "/primary-setup.sql"]
+
+  # Sprint 6 (Ayoola): replica 1, on the intranet next to the primary. A read-only copy that
+  # streams every change as it happens. Its data lives in ./storage/db/replica-intranet.
+  replica-intranet:
+    image: postgres:16
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/replica.sh"]
+    depends_on:
+      replication-setup:
+        condition: service_completed_successfully
+    environment:
+      PRIMARY_HOST: 10.0.2.30
+      REPLICA_NAME: replica_intranet
+      PGPASSWORD: replicator
+      PGDATA: /var/lib/postgresql/data
+    volumes:
+      - ./storage/db/replica-intranet:/var/lib/postgresql/data
+      - ./replication/replica.sh:/replica.sh:ro
+    networks:
+      intranet:
+        ipv4_address: 10.0.2.31
+    healthcheck: &replica-health
+      test: ["CMD-SHELL", "psql -h 127.0.0.1 -U nocobase -d nocobase -XAtc 'select status from pg_stat_wal_receiver' | grep -q streaming"]
+      interval: 5s
+      timeout: 5s
+      start_period: 30s
+      retries: 60
+
+  # Sprint 6 (Ayoola): replica 2, offsite. It runs on the work-from-home computer (it shares
+  # that computer's network), which is on the internet only. The primary is on the intranet,
+  # so the only path is the WireGuard tunnel: replication travels encrypted through the VPN.
+  # It listens on localhost only, so the copy is not offered to the internet.
+  replica-offsite:
+    image: postgres:16
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/replica.sh"]
+    network_mode: service:home
+    depends_on:
+      home:
+        condition: service_healthy
+      replication-setup:
+        condition: service_completed_successfully
+    environment:
+      PRIMARY_HOST: 10.0.2.30
+      REPLICA_NAME: replica_offsite
+      REPLICA_LISTEN: localhost
+      PGPASSWORD: replicator
+      PGDATA: /var/lib/postgresql/data
+    volumes:
+      - ./storage/db/replica-offsite:/var/lib/postgresql/data
+      - ./replication/replica.sh:/replica.sh:ro
+    healthcheck: *replica-health
 
   prototype-migrations:
     image: postgres:16
